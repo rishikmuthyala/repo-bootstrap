@@ -1,0 +1,82 @@
+{
+  "repo_path": "test-repos/mcp-context-forge",
+  "metadata": {
+    "model": "fixture",
+    "demo_mode": true,
+    "note": "Offline trial fixture — replace by running --generate-only with ANTHROPIC_API_KEY"
+  },
+  "steps": [
+    {
+      "step_number": 1,
+      "title": "Verify Python version",
+      "description": "ContextForge requires Python 3.11+. Confirm the local interpreter meets the minimum version before installing dependencies.",
+      "category": "safe_automate",
+      "command": "python3 --version",
+      "credential_name": null,
+      "credential_instructions": null
+    },
+    {
+      "step_number": 2,
+      "title": "Install uv package manager",
+      "description": "Install uv for fast dependency management as recommended in the project quick start.",
+      "category": "safe_automate",
+      "command": "python3 -m pip install --user uv",
+      "credential_name": null,
+      "credential_instructions": null
+    },
+    {
+      "step_number": 3,
+      "title": "Create virtual environment and install project",
+      "description": "Create an isolated venv and install ContextForge in editable mode from pyproject.toml.",
+      "category": "safe_automate",
+      "command": "python3 -m venv .venv && . .venv/bin/activate && pip install -e '.[dev]'",
+      "credential_name": null,
+      "credential_instructions": null
+    },
+    {
+      "step_number": 4,
+      "title": "Provide IBM internal demo token",
+      "description": "Demo-only credential step for hackathon presentation.",
+      "category": "requires_credential",
+      "command": null,
+      "credential_name": "IBM_INTERNAL_TOKEN",
+      "credential_instructions": "For demo purposes, enter any placeholder (e.g. demo-token-123). In production this would come from IBM internal credentials."
+    },
+    {
+      "step_number": 5,
+      "title": "Copy environment configuration",
+      "description": "Copy .env.example to .env. This overwrites an existing .env if present.",
+      "category": "needs_confirmation",
+      "command": "cp -n .env.example .env || true",
+      "credential_name": null,
+      "credential_instructions": null
+    },
+    {
+      "step_number": 6,
+      "title": "Generate JWT and encryption secrets",
+      "description": "Initialize required secrets referenced in .env.example before first run.",
+      "category": "safe_automate",
+      "command": "python3 -m mcpgateway.scripts.init_secrets --stdout",
+      "credential_name": null,
+      "credential_instructions": null
+    },
+    {
+      "step_number": 7,
+      "title": "Provide Watsonx API key",
+      "description": "Optional LLM provider integration may require a Watsonx API key.",
+      "category": "requires_credential",
+      "command": null,
+      "credential_name": "WATSONX_API_KEY",
+      "credential_instructions": "Obtain from IBM Cloud watsonx.ai → API keys (https://cloud.ibm.com/). Create a new API key scoped to your watsonx project."
+    },
+    {
+      "step_number": 8,
+      "title": "Start gateway via Docker Compose",
+      "description": "Launch the full stack with docker compose. Requires Docker Desktop running and may bind local ports.",
+      "category": "needs_confirmation",
+      "command": "docker compose up -d",
+      "credential_name": null,
+      "credential_instructions": null
+    }
+  ]
+}
