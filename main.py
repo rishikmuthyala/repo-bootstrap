@@ -22,6 +22,7 @@ from export_guide import export_setup_guide, save_setup_html, save_setup_pdf, de
 from models import SetupDocument, StepCategory, StepResult, VerificationResult
 from repo_hints import extract_repo_hints, refine_steps_with_hints
 from workflow import should_use_cached_doc, workflow_output_paths
+import scrape_integration
 
 console = Console()
 
@@ -129,8 +130,124 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Generate guide and show execution plan without running commands.",
     )
+    workflow_parser.add_argument(
+        "--scrape",
+        action="store_true",
+        help=(
+            "Enable the Selenium browser layer: reuse a persistent IBM Cloud/SSO "
+            "session, pause for human login at blockers, and feed scraped docs "
+            "into the setup plan. Requires `pip install selenium` + Chrome."
+        ),
+    )
+    workflow_parser.add_argument(
+        "--scrape-url",
+        action="append",
+        default=None,
+        metavar="URL",
+        help="Additional URL for the scraper to visit (repeatable).",
+    )
+    workflow_parser.add_argument(
+        "--scrape-headless",
+        action="store_true",
+        help="Run the scraper browser headless (not recommended — blockers need a visible window).",
+    )
+
+    guide_parser = subparsers.add_parser(
+        "guide",
+        help="Conversational guided setup for the current repo (reads files, explains "
+             "requirements, writes a guide, then optionally runs it step by step).",
+    )
+    guide_parser.add_argument(
+        "repo_path",
+        type=str,
+        nargs="?",
+        default=".",
+        help="Path to the repository to set up (default: current directory).",
+    )
+    mode_group = guide_parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--auto",
+        dest="mode",
+        action="store_const",
+        const="auto",
+        help="Skip the prompt and run the setup guide autonomously.",
+    )
+    mode_group.add_argument(
+        "--manual",
+        dest="mode",
+        action="store_const",
+        const="manual",
+        help="Skip the prompt and just produce the guide for you to follow yourself.",
+    )
+    guide_parser.set_defaults(mode=None)
 
     return parser
+
+
+def _rich_handoff_callback(message: str, url: str) -> None:
+    """Rich-styled blocker handoff prompt for the scraper."""
+    console.print(Panel(
+        f"{message}\n\n[bold]Current page:[/bold] {url}\n\n"
+        "Sign in / clear the wall in the [bold]open Chrome window[/bold]. "
+        "The scraper resumes automatically once it detects the wall is gone "
+        "(or press Enter here once you're through).",
+        title="[magenta]Blocker — human login required[/magenta]",
+        border_style="magenta",
+    ))
+    try:
+        input()
+    except EOFError:
+        pass
+
+
+def _run_scrape_phase(
+    repo_path: Path,
+    ingested_files: dict[str, str],
+    repo_hints: dict,
+    *,
+    scrape_urls: list[str] | None,
+    headless: bool,
+) -> tuple[dict[str, str], list[dict[str, str]]]:
+    """Run the Selenium scraper and merge results into the ingest set.
+
+    Degrades gracefully: if Selenium/Chrome is unavailable, prints a warning and
+    returns the inputs unchanged so the pipeline still runs.
+    """
+    import browser_session
+    import scraper
+
+    console.rule("[bold]Scrape[/bold] Browser layer (Selenium)")
+
+    if not browser_session.selenium_available():
+        console.print(
+            "[yellow]Selenium not installed — skipping --scrape.[/yellow] "
+            "Run [cyan]pip install selenium[/cyan] (+ Chrome) to enable it."
+        )
+        return ingested_files, []
+
+    targets = scrape_integration.default_scrape_targets(repo_hints, extra=scrape_urls)
+    console.print(f"Visiting [green]{len(targets)}[/green] target(s) with a persistent session.")
+
+    try:
+        with browser_session.browser_session(str(repo_path), headless=headless) as driver:
+            session = scraper.ScraperSession(driver, on_handoff=_rich_handoff_callback)
+            result = session.run(targets)
+    except browser_session.BrowserUnavailableError as exc:
+        console.print(f"[yellow]Browser unavailable — skipping --scrape:[/yellow] {exc}")
+        return ingested_files, []
+
+    written = scrape_integration.persist_artifacts(str(repo_path), result)
+    merged = scrape_integration.merge_into_ingest(ingested_files, result)
+    access_summary = scrape_integration.access_context_summary(result)
+
+    console.print(
+        f"Captured [green]{len(result.artifacts)}[/green] page(s), "
+        f"[yellow]{result.blockers_encountered}[/yellow] blocker handoff(s); "
+        f"saved {len(written)} doc(s) to .repo-bootstrap/scraped/."
+    )
+    if access_summary:
+        console.print(f"Recorded [magenta]{len(access_summary)}[/magenta] credential-source page(s).")
+    return merged, access_summary
 
 
 def run_setup(
@@ -145,6 +262,9 @@ def run_setup(
     export_markdown: bool = False,
     export_guide: bool = False,
     output: str | None = None,
+    scrape: bool = False,
+    scrape_urls: list[str] | None = None,
+    scrape_headless: bool = False,
 ) -> int:
     """Orchestrate Stages 0 → 1 → 2 → 3 for the given repository."""
     resolved = Path(repo_path).resolve()
@@ -171,6 +291,17 @@ def run_setup(
         return 1
 
     repo_hints = extract_repo_hints(str(resolved), ingested_files)
+
+    # --- Optional scrape phase (Selenium browser layer) ---
+    scraped_access_context: list[dict[str, str]] = []
+    if scrape:
+        ingested_files, scraped_access_context = _run_scrape_phase(
+            resolved,
+            ingested_files,
+            repo_hints,
+            scrape_urls=scrape_urls,
+            headless=scrape_headless,
+        )
 
     # --- Stage 1: Generate setup document ---
     console.rule("[bold]Stage 1[/bold] Generate setup document")
@@ -201,6 +332,9 @@ def run_setup(
             console.print("[yellow]Demo mode:[/yellow] injected IBM_INTERNAL_TOKEN step.")
 
         _save_document(document, resolved, output)
+
+    if scraped_access_context:
+        document.metadata["scraped_access_context"] = scraped_access_context
 
     _export_markdown_if_requested(document, resolved, output, export_markdown)
     _export_guide_if_requested(document, resolved, export_guide)
@@ -259,6 +393,9 @@ def run_workflow(
     resume: bool = False,
     regenerate: bool = False,
     dry_run: bool = False,
+    scrape: bool = False,
+    scrape_urls: list[str] | None = None,
+    scrape_headless: bool = False,
 ) -> int:
     """One-command automated workflow: plan → execute instructions → verify → export guide."""
     resolved = Path(repo_path).resolve()
@@ -286,10 +423,20 @@ def run_workflow(
         export_markdown=False,
         export_guide=True,
         output=None,
+        scrape=scrape,
+        scrape_urls=scrape_urls,
+        scrape_headless=scrape_headless,
     )
 
-    if exit_code == 0 or dry_run:
-        _print_workflow_outputs(resolved)
+    # Always surface the generated artifacts — the setup guide/PDF is the whole
+    # deliverable and is useful even when some optional steps failed (e.g. Docker
+    # not installed). Previously this was hidden on any non-zero exit.
+    _print_workflow_outputs(resolved)
+    if exit_code != 0 and not dry_run:
+        console.print(
+            "\n[dim]Note: some steps failed (often optional/environment — e.g. Docker "
+            "not running). The setup guide above was still generated.[/dim]"
+        )
     return exit_code
 
 
@@ -497,7 +644,14 @@ def main(argv: list[str] | None = None) -> int:
             resume=args.resume,
             regenerate=args.regenerate,
             dry_run=args.dry_run,
+            scrape=args.scrape,
+            scrape_urls=args.scrape_url,
+            scrape_headless=args.scrape_headless,
         )
+
+    if args.command == "guide":
+        import guided
+        return guided.run_guided(args.repo_path, mode=args.mode)
 
     parser.print_help()
     return 1

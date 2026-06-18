@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Conversational guided setup launcher.
+#
+# Run it from the repo-bootstrap directory:
+#   ./guide                 # set up the CURRENT directory (where you run it)
+#   ./guide /path/to/repo   # set up another repo
+#   ./guide --auto          # run the guide autonomously, no prompt
+#   ./guide --manual        # just produce the guide to follow yourself
+#
+# It ensures the virtualenv + dependencies exist, then hands off to
+# `python main.py guide ...`. The target repo defaults to your current working
+# directory, so you can also symlink this onto your PATH and run `guide` from
+# inside any project.
+set -euo pipefail
+
+# Directory this script lives in (repo-bootstrap), resolving symlinks.
+SOURCE="${BASH_SOURCE[0]}"
+while [ -h "${SOURCE}" ]; do
+  DIR="$(cd -P "$(dirname "${SOURCE}")" && pwd)"
+  SOURCE="$(readlink "${SOURCE}")"
+  [[ "${SOURCE}" != /* ]] && SOURCE="${DIR}/${SOURCE}"
+done
+ROOT="$(cd -P "$(dirname "${SOURCE}")" && pwd)"
+
+# Remember where the user invoked us, so `./guide` (no path) targets THAT repo.
+INVOKED_FROM="$(pwd)"
+
+# Activate (or create) the project venv without changing the user's shell.
+if [ -d "${ROOT}/.venv" ]; then
+  # shellcheck disable=SC1091
+  source "${ROOT}/.venv/bin/activate"
+else
+  echo "First run — creating virtualenv and installing dependencies…"
+  python3 -m venv "${ROOT}/.venv"
+  # shellcheck disable=SC1091
+  source "${ROOT}/.venv/bin/activate"
+  pip install -r "${ROOT}/requirements.txt" -q
+fi
+
+# If the first argument is a path (not a flag), use it as the target repo;
+# otherwise default to the directory the user ran ./guide from.
+TARGET="${INVOKED_FROM}"
+if [[ $# -gt 0 && "${1}" != -* ]]; then
+  TARGET="${1}"
+  shift
+fi
+
+# "$@" is safe under `set -u` even when empty (unlike an empty array on the
+# bash 3.2 that ships with macOS), so pass remaining flags through directly.
+exec python "${ROOT}/main.py" guide "${TARGET}" "$@"

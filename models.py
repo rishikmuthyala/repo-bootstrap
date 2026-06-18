@@ -66,3 +66,57 @@ class SetupDocument:
     repo_path: str
     steps: list[SetupStep] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
+
+
+# --------------------------------------------------------------------------- #
+# Browser-automation (Selenium) layer
+# --------------------------------------------------------------------------- #
+
+
+class ScraperState(str, Enum):
+    """The two operating states of the workflow scraper.
+
+    REUSE_SESSION — a valid (persisted) browser session is in effect and a known
+        authenticated layout (e.g. IBM Cloud) is on screen, so the scraper can
+        keep collecting setup docs / access info automatically.
+    BLOCKED — the scraper is parked in front of a login / SSO / MFA wall and
+        cannot proceed without a human. It hands the live browser to the user,
+        waits for them to authenticate, then returns to REUSE_SESSION.
+    """
+
+    REUSE_SESSION = "reuse_session"
+    BLOCKED = "blocked"
+
+
+class LayoutKind(str, Enum):
+    """Classification of the page currently loaded in the browser."""
+
+    AUTHENTICATED = "authenticated"  # a known, signed-in layout — keep scraping
+    BLOCKER = "blocker"              # a login / SSO / MFA wall — needs the human
+    UNKNOWN = "unknown"             # not recognised — treat conservatively
+
+
+@dataclass
+class ScrapedArtifact:
+    """A single document/page captured by the scraper.
+
+    `content` holds visible page text only — never raw credentials, tokens, or
+    cookies. `source_url` is recorded so the provenance is auditable.
+    """
+
+    name: str
+    source_url: str
+    content: str
+    kind: str = "doc"  # "doc" (setup text) or "access" (credential context)
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class ScrapeResult:
+    """Outcome of a full scraper run."""
+
+    artifacts: list[ScrapedArtifact] = field(default_factory=list)
+    final_state: ScraperState = ScraperState.REUSE_SESSION
+    visited_urls: list[str] = field(default_factory=list)
+    blockers_encountered: int = 0
+    notes: list[str] = field(default_factory=list)

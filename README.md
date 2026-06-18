@@ -90,10 +90,97 @@ repo-bootstrap/
 ├── export_markdown.py     # Markdown SETUP.md export
 ├── repo_hints.py          # Makefile/port hints + doc refinement
 ├── execution_state.py     # --resume checkpointing
+├── browser_session.py     # Selenium driver w/ persistent Chrome profile
+├── layout_signatures.py   # DOM signatures: IBM Cloud vs login/SSO blockers
+├── scraper.py             # Two-state scraper (reuse-session / blocked)
+├── scrape_integration.py  # Merge scraped docs into ingest; access context
 ├── scripts/
 │   ├── demo.sh            # Hackathon demo script
+│   ├── demo_scrape.sh     # Demo: browser layer (--scrape --demo-mode)
 │   └── run_trial.sh
 ```
+
+## Guided mode — `guide` (conversational, current repo)
+
+The friendliest entry point. Run it from inside any repo and it talks you through
+setup:
+
+```bash
+# Easiest: the ./guide launcher (handles the venv for you)
+./guide                  # set up the directory you run it from
+./guide /path/to/repo    # set up another repo
+./guide --auto           # run it autonomously, no prompt
+./guide --manual         # just write the guide
+
+# Equivalent, via Python directly
+python main.py guide        # defaults to current dir
+python main.py guide . --auto
+python main.py guide . --manual
+```
+
+Tip: symlink `guide` onto your PATH (e.g. `ln -s "$PWD/guide" /usr/local/bin/guide`)
+and then just run `guide` from inside any project.
+
+What it does:
+
+1. **Reads your repo and explains it** — where you are, the detected stack, the
+   files that define setup, and the aggregated requirements (incl. which
+   credentials you'll need and why).
+2. **Writes a setup guide** (`.repo-bootstrap/setup-guide.pdf` / `.html` /
+   `SETUP.md`). Plan source is Claude when an API key is available, otherwise a
+   **built-in local analyzer** so it works with no API credits.
+3. **Asks how to proceed** — read the guide and do it yourself, or let the agent
+   run it.
+4. **Autonomous run:** safe steps execute automatically; side-effecting steps
+   pause for a yes/no; credential steps stop, tell you exactly where to get the
+   value (e.g. IBM Cloud watsonx API keys), and take it via masked input. If a
+   step fails it shows the error and offers to let you fix it and retry.
+5. **Finishes** with a final verification pass and a clear "you're all set"
+   message.
+
+No Anthropic credits required — the local analyzer covers Python/Node/Go/Java
+repos, `.env.example` credential detection, Makefile targets, and Docker Compose.
+
+## Browser layer — `workflow --scrape` (Selenium)
+
+An optional browser-automation layer for setup steps that live behind IBM Cloud /
+internal SSO. It runs **before** Stage 1 so anything it captures feeds the plan.
+
+It is a **two-state machine** built around a *persistent* Chrome profile
+(`<repo>/.repo-bootstrap/browser-profile/`, git-ignored), so a session you sign
+into once is reused on later runs:
+
+| State | Meaning | Behavior |
+|-------|---------|----------|
+| `REUSE_SESSION` | A valid session is in effect and a known authenticated layout (IBM Cloud, Carbon apps) is on screen | `reuse_credentials_sequence` scrapes the page and keeps going |
+| `BLOCKED` | A login / SSO / MFA / VPN wall is detected | `bypass_sequence` parks the scraper, **hands the live browser to you** to authenticate, polls until the wall clears, then `return_to_workflow` flips back to `REUSE_SESSION` |
+
+`detect_layout` checks **blocker signatures before authenticated ones** — when in
+doubt it hands off to the human rather than barreling through.
+
+**Safety:** the "bypass" is a human handoff, not an attempt to defeat an auth
+control. This layer never types, reads, or logs a credential value — it captures
+only visible page text, and `access`-kind pages (IAM/credential screens) are
+recorded as the *location* of a secret, never the secret itself. Scraped docs are
+merged into the Stage 0 ingest set; credential-source pages are attached to the
+plan as `scraped_access_context` metadata.
+
+```bash
+# Reuse a persistent IBM Cloud session; pause for login at blockers
+python main.py workflow test-repos/mcp-context-forge --scrape --demo-mode
+
+# Add extra pages for the scraper to visit
+python main.py workflow test-repos/mcp-context-forge --scrape \
+  --scrape-url https://cloud.ibm.com/iam/apikeys
+
+# Or use the demo script (adds --demo-mode for the credential-pause flow)
+./scripts/demo_scrape.sh
+AUTO_YES=1 SCRAPE_URL="https://cloud.ibm.com/iam/apikeys" ./scripts/demo_scrape.sh
+```
+
+Requires `pip install selenium` plus Google Chrome and a matching chromedriver.
+If Selenium or Chrome is unavailable, `--scrape` prints a warning and the rest of
+the pipeline runs normally.
 
 ## Setup (developers)
 

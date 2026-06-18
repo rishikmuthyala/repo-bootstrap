@@ -6,6 +6,7 @@ import getpass
 import os
 import re
 import secrets
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Callable, Optional
@@ -155,6 +156,80 @@ def _command_timeout(command: str) -> int:
     return DEFAULT_COMMAND_TIMEOUT
 
 
+# Keys whose values must never reach the terminal, the results table, or any
+# output file (e.g. execution-state.json). Generated dev secrets like
+# JWT_SECRET_KEY printed by init_secrets are the main offender.
+_SECRET_KEY_HINT = re.compile(
+    r"(SECRET|TOKEN|PASSWORD|PASSWD|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY)",
+    re.IGNORECASE,
+)
+_ASSIGNMENT = re.compile(
+    r"^(?P<pre>\s*(?:export\s+)?)(?P<key>[A-Za-z0-9_]+)(?P<sep>\s*[=:]\s*)(?P<val>.+)$"
+)
+
+
+# Shell constructs that aren't external programs and shouldn't be PATH-checked.
+_SHELL_CONSTRUCTS = frozenset({
+    ".", "source", "cd", "export", "test", "[", "true", "false", "echo", ":",
+    "set", "unset", "read", "eval", "exec", "wait",
+})
+
+
+def _primary_tool(command: str) -> Optional[str]:
+    """Return the first real program token, skipping env-assignments and sudo."""
+    tokens = command.strip().split()
+    i = 0
+    while i < len(tokens) and "=" in tokens[i] and not tokens[i].startswith("-"):
+        i += 1  # leading VAR=value assignments
+    if i < len(tokens) and tokens[i] == "sudo":
+        i += 1
+    return tokens[i] if i < len(tokens) else None
+
+
+def missing_tool(command: str) -> Optional[str]:
+    """Name of the command's primary tool if it's not installed, else None.
+
+    Lets the executor SKIP (not fail) steps whose required CLI is absent — e.g.
+    `docker compose ...` on a machine without Docker — so an optional/unavailable
+    tool doesn't turn the whole run red.
+    """
+    tool = _primary_tool(command)
+    if not tool or tool in _SHELL_CONSTRUCTS or "/" in tool:
+        return None
+    return tool if shutil.which(tool) is None else None
+
+
+def _daemon_unavailable(stderr: str) -> bool:
+    """Detect 'tool installed but its service is down' (notably the Docker daemon)."""
+    low = (stderr or "").lower()
+    return (
+        "cannot connect to the docker daemon" in low
+        or "is the docker daemon running" in low
+        or "error during connect" in low  # Docker Desktop not started (Windows/mac)
+    )
+
+
+def redact_secrets(text: Optional[str]) -> Optional[str]:
+    """Mask values of secret-looking KEY=VALUE / KEY: VALUE lines in command output.
+
+    Applied to everything that becomes a StepResult.output so raw secret values
+    are never printed or persisted. The real values are still written to .env by
+    the dedicated writers — this only sanitises displayed/logged text.
+    """
+    if not text:
+        return text
+    lines_out: list[str] = []
+    for line in text.splitlines():
+        match = _ASSIGNMENT.match(line)
+        if match and _SECRET_KEY_HINT.search(match.group("key")):
+            lines_out.append(
+                f"{match.group('pre')}{match.group('key')}{match.group('sep')}***redacted***"
+            )
+        else:
+            lines_out.append(line)
+    return "\n".join(lines_out)
+
+
 def execute_steps(
     steps: list[SetupStep],
     *,
@@ -207,6 +282,44 @@ def execute_steps(
     return results
 
 
+def execute_single_step(
+    step: SetupStep,
+    *,
+    repo_path: str,
+    on_confirm: Optional[ConfirmCallback] = None,
+    on_credential: Optional[CredentialCallback] = None,
+    dry_run: bool = False,
+    auto_yes: bool = False,
+    repo_hints: Optional[dict] = None,
+) -> StepResult:
+    """Execute exactly one step, branching by category. No state persistence.
+
+    This is the building block for the interactive guided mode, which narrates
+    and verifies each step itself and so manages its own checkpointing/retry.
+    Reuses the same category logic (env writing, secret redaction, init_secrets
+    handling) as the batch executor.
+    """
+    confirm = on_confirm or (auto_confirm_callback if auto_yes else default_confirm_callback)
+    credential = on_credential or (auto_credential_callback if auto_yes else default_credential_callback)
+    hints = repo_hints or {}
+
+    if step.category == StepCategory.SAFE_AUTOMATE:
+        return _execute_safe_step(step, repo_path, dry_run=dry_run, repo_hints=hints)
+    if step.category == StepCategory.NEEDS_CONFIRMATION:
+        return _execute_confirmation_step(
+            step, repo_path, confirm, dry_run=dry_run, repo_hints=hints, auto_yes=auto_yes,
+        )
+    if step.category == StepCategory.REQUIRES_CREDENTIAL:
+        return _execute_credential_step(step, repo_path, credential, dry_run=dry_run)
+    return StepResult(
+        step_number=step.step_number,
+        title=step.title,
+        category=step.category,
+        status="failed",
+        error=f"Unknown category: {step.category}",
+    )
+
+
 def _run_step_command(
     step: SetupStep,
     repo_path: str,
@@ -215,6 +328,19 @@ def _run_step_command(
     repo_hints: Optional[dict] = None,
 ) -> StepResult:
     """Run a command and map result to StepResult."""
+    tool = missing_tool(command)
+    if tool:
+        return StepResult(
+            step_number=step.step_number,
+            title=step.title,
+            category=step.category,
+            status="skipped",
+            output=(
+                f"Required tool '{tool}' is not installed — skipping this step. "
+                f"Install {tool} and re-run to enable it."
+            ),
+        )
+
     timeout = _command_timeout(command)
     code, stdout, stderr = run_command(command, repo_path, timeout=timeout)
     combined = _combine_output(stdout, stderr)
@@ -224,6 +350,10 @@ def _run_step_command(
 
     if "init_secrets" in command:
         apply_init_secrets_output(repo_path, combined)
+
+    # Sanitise AFTER parsing secrets into .env, BEFORE the value can reach any
+    # StepResult.output (terminal table + execution-state.json).
+    combined = redact_secrets(combined)
 
     if "make dev" in command and code == 124:
         return StepResult(
@@ -242,6 +372,25 @@ def _run_step_command(
             status="success",
             output=combined or "Local endpoint reachable.",
         )
+
+    # Tool present but unusable → skip with guidance rather than failing the run.
+    if code != 0:
+        if code == 127:
+            return StepResult(
+                step_number=step.step_number,
+                title=step.title,
+                category=step.category,
+                status="skipped",
+                output="A required command was not found (exit 127) — skipping this step.",
+            )
+        if _daemon_unavailable(stderr):
+            return StepResult(
+                step_number=step.step_number,
+                title=step.title,
+                category=step.category,
+                status="skipped",
+                output="Docker is installed but not running — start Docker Desktop to enable this step.",
+            )
 
     return StepResult(
         step_number=step.step_number,
@@ -377,6 +526,7 @@ def _execute_credential_step(
         combined = _combine_output(stdout, stderr)
         if "init_secrets" in step.command:
             apply_init_secrets_output(repo_path, combined)
+        combined = redact_secrets(combined)
         return StepResult(
             step_number=step.step_number,
             title=step.title,

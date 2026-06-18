@@ -2,3 +2,6 @@ anthropic>=0.40.0
 python-dotenv>=1.0.0
 rich>=13.0.0
 xhtml2pdf>=0.2.16
+# Optional: only needed for the `workflow --scrape` browser layer.
+# Also requires Google Chrome + a matching chromedriver on PATH.
+selenium>=4.18.0

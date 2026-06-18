@@ -51,11 +51,20 @@ def infer_verification_checks(
             ))
 
     if (root / "package.json").exists():
-        checks.append(VerificationCheck(
-            name="node_deps",
-            description="Verify Node.js dependencies are installed (npm ls).",
-            command="npm ls --depth=0",
-        ))
+        if (root / "node_modules").is_dir():
+            checks.append(VerificationCheck(
+                name="node_deps",
+                description="Verify Node.js dependencies are installed (npm ls).",
+                command="npm ls --depth=0",
+            ))
+        else:
+            # Deps were never installed — nothing to verify. Report as a clear
+            # skip rather than failing the pipeline over an un-run optional step.
+            checks.append(VerificationCheck(
+                name="node_deps",
+                description="Node.js dependencies not installed (no node_modules) — run `npm install` to enable.",
+                command=None,
+            ))
 
     if (root / "go.mod").exists() and shutil.which("go"):
         checks.append(VerificationCheck(
@@ -133,7 +142,11 @@ def _python_import_command(
 def run_single_check(check: VerificationCheck, repo_path: str) -> VerificationResult:
     """Execute one verification check."""
     if not check.command:
-        return VerificationResult(name=check.name, status="skipped", output="No command defined.")
+        return VerificationResult(
+            name=check.name,
+            status="skipped",
+            output=check.description or "No command defined.",
+        )
 
     tool = check.command.split()[0]
     if tool in {"npm", "go", "docker", "docker-compose", "curl"} and not shutil.which(tool.split("-")[0]):
@@ -155,6 +168,23 @@ def run_single_check(check: VerificationCheck, repo_path: str) -> VerificationRe
                 status="skipped",
                 output="Server not running (start dev server to enable this check).",
             )
+
+    if check.name == "node_deps" and code != 0:
+        # `npm ls` exits non-zero on peer/extraneous warnings too. Only fail on a
+        # genuinely broken tree; otherwise the deps are present and usable.
+        low = combined.lower()
+        if any(marker in low for marker in ("missing:", "invalid:", "unmet dependency")):
+            return VerificationResult(
+                name=check.name,
+                status="fail",
+                output=combined or None,
+                error=f"Exit code {code}",
+            )
+        return VerificationResult(
+            name=check.name,
+            status="pass",
+            output="Dependencies present (npm reported only peer/extraneous warnings).",
+        )
 
     if code == 0:
         return VerificationResult(name=check.name, status="pass", output=combined or None)

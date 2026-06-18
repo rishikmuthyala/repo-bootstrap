@@ -20,7 +20,7 @@
       "title": "Install uv package manager",
       "description": "Install uv for fast dependency management as recommended in the project quick start.",
       "category": "safe_automate",
-      "command": "python3 -m pip install --user uv",
+      "command": "python3 -m pip install uv",
       "credential_name": null,
       "credential_instructions": null
     },
